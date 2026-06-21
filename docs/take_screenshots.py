@@ -153,9 +153,9 @@ def run():
             print(f"  ! history: {e}")
 
         # ── 10. QR Verify page ────────────────────────────────────────────────
-        print("[10] QR Verify page (pass_id=450025)...")
+        print("[10] QR Verify page (pass_id=480021)...")
         try:
-            page.goto(f"{BASE}/verify/450025")
+            page.goto(f"{BASE}/verify/480021")
             page.wait_for_load_state("networkidle")
             time.sleep(1)
             ss(page, "09_qr_verify_page")
