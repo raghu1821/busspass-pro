@@ -10,14 +10,11 @@ import string
 import threading
 from datetime import datetime, timedelta
 from werkzeug.security import generate_password_hash, check_password_hash
-from dotenv import load_dotenv
-
-# Load .env file so local dev uses the same cloud DB as Render
-load_dotenv()
+from settings import database_config, required_setting
 
 app = Flask(__name__)
 app.config["UPLOAD_FOLDER"] = "static/uploads"
-app.secret_key = os.getenv("SECRET_KEY", "[REMOVED]")
+app.secret_key = required_setting("SECRET_KEY")
 app.config["TEMPLATES_AUTO_RELOAD"] = True
 
 ALLOWED_EXTENSIONS = {'png', 'jpg', 'jpeg', 'webp', 'gif'}
@@ -34,17 +31,7 @@ app.config["MAIL_DEFAULT_SENDER"] = os.getenv("MAIL_USER", "")
 mail = Mail(app)
 
 # ── Database Config ─────────────────────────────────────────────────────────
-_db_config = {
-    "host":     os.getenv("DB_HOST", "localhost"),
-    "user":     os.getenv("DB_USER", "root"),
-    "password": os.getenv("DB_PASSWORD", "[REMOVED]"),
-    "database": os.getenv("DB_NAME", "buspassdb"),
-    "port":     int(os.getenv("DB_PORT", 3306))
-}
-if _db_config["host"] != "localhost":
-    _db_config["ssl_disabled"]        = False
-    _db_config["ssl_verify_cert"]     = False
-    _db_config["ssl_verify_identity"] = False
+_db_config = database_config()
 
 _db_conn = None
 
@@ -1560,7 +1547,7 @@ def admin_login():
 
         admin = cursor.fetchone()
 
-        if admin and (admin["password"] == password or check_password_hash(admin["password"], password)):
+        if admin and admin["password"] and check_password_hash(admin["password"], password):
 
             session["admin"] = admin["username"]
 

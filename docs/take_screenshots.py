@@ -1,31 +1,25 @@
-"""
-Fresh screenshot script using real TiDB Cloud credentials.
-Connects to local Flask server on http://127.0.0.1:5000
-Uses passengers with actual data from the database.
-"""
-import os, time, sys
+"""Capture local demo screens using disposable test accounts only."""
+import os
+import time
+import sys
+from pathlib import Path
 from playwright.sync_api import sync_playwright
 
-BASE   = "http://127.0.0.1:5000"
-OUTDIR = r"c:\Users\ragha\OneDrive\Documents\projects\PROJECT\BUSS_PASS_MANAGEMENT\docs\screenshots"
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from settings import required_setting
+
+BASE = "http://127.0.0.1:5000"
+OUTDIR = str(Path(__file__).resolve().parent / "screenshots")
 os.makedirs(OUTDIR, exist_ok=True)
 
-# Best credentials from DB:
-# - charu: Physically Challenged, Verified doc, Approved application (good for dashboard)
-# - PC Test User: Physically Challenged, Verified doc, Active pass (good for view_pass)
-# Admin: username=admin, password=[REMOVED] (via /admin_login)
-
-PASSENGER_EMAIL    = "[REMOVED]"      # Has Approved application + Verified doc
-PASSENGER_PASSWORD = "[REMOVED]"
-
-PASS_USER_EMAIL    = "[REMOVED]"  # Has Active pass
-PASS_USER_PASSWORD = "[REMOVED]"
-
-STUDENT_EMAIL      = "[REMOVED]"       # Student with Approved app - for fare preview
-STUDENT_PASSWORD   = "[REMOVED]"
-
-ADMIN_USER     = "admin"
-ADMIN_PASSWORD = "[REMOVED]"
+PASSENGER_EMAIL = required_setting("DEMO_PASSENGER_EMAIL")
+PASSENGER_PASSWORD = required_setting("DEMO_PASSENGER_PASSWORD")
+PASS_USER_EMAIL = required_setting("DEMO_PASS_USER_EMAIL")
+PASS_USER_PASSWORD = required_setting("DEMO_PASS_USER_PASSWORD")
+STUDENT_EMAIL = required_setting("DEMO_STUDENT_EMAIL")
+STUDENT_PASSWORD = required_setting("DEMO_STUDENT_PASSWORD")
+ADMIN_USER = required_setting("DEMO_ADMIN_USER")
+ADMIN_PASSWORD = required_setting("DEMO_ADMIN_PASSWORD")
 
 def ss(page, name, full=True, delay=0):
     if delay:

@@ -65,58 +65,9 @@ CREATE TABLE `payment` (
 -- 6. Admin Table (Stores backend administrator credentials)
 CREATE TABLE `admin` (
   `admin_id` INT NOT NULL AUTO_INCREMENT,
-  `username` VARCHAR(100) DEFAULT NULL,
-  `password` VARCHAR(100) DEFAULT NULL,
+  `username` VARCHAR(100) NOT NULL UNIQUE,
+  `password` VARCHAR(255) NOT NULL,
   PRIMARY KEY (`admin_id`)
 ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4;
 
-
-use buspassdb;
-
--- View all registered passengers (and check verification document upload status)
-SELECT * FROM passenger;
-
--- View all pass applications (and verify pending/approved statuses)
-SELECT * FROM pass_application;
-
--- View all generated active and expired passes (and their validity dates)
-SELECT * FROM pass;
-
-
-
-
-
--- 1. Switch to your database
-USE buspassdb;
-
--- 2. Clear old mock applications from January to May
-DELETE FROM pass_application WHERE created_at < '2026-06-01';
-
--- 3. Clear old mock passes from January to May
--- (This ensures only your active June passes are counted)
-DELETE FROM pass WHERE valid_until < '2026-07-01';
-
--- 4. (Optional) Clear old passenger accounts that you don't need
-DELETE FROM passenger WHERE email IN ('m123@gmail.com', '[REMOVED]', 'ra123@gmail.com', 'si123@gmail.com', 'sha123@gmail.com');
-
--- View all bus routes and their corresponding base fares
-SELECT * FROM route;
-
--- View all payment transactions
-SELECT * FROM payment;
-
--- View all administrators
-SELECT * FROM admin;
-
-UPDATE pass_application SET status = 'Approved' WHERE application_id = 12;
-UPDATE pass SET status = 'Expired' WHERE passenger_name = 'Demo Student';
-UPDATE route SET base_fare = 35.00 WHERE source = 'Majestic' AND destination = 'Kengeri';
-
-UPDATE pass_application SET status = 'Approved' 
-WHERE passenger_name = 'Demo Student' AND status = 'Pending';
-
-UPDATE passenger SET doc_status = 'Verified' WHERE email = 'demo@gmail.com';
-
-UPDATE pass_application SET status = 'Approved' WHERE application_id = 12;
-
-SELECT passenger_id, full_name, email, phone, category, doc_status FROM passenger;
+-- Create the first administrator separately using manage_admin.py.

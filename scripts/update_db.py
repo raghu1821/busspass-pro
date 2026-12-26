@@ -3,13 +3,14 @@ import mysql.connector
 import random
 from datetime import datetime, timedelta
 
-db_config = {
-    "host":     os.getenv("DB_HOST", "localhost"),
-    "user":     os.getenv("DB_USER", "root"),
-    "password": os.getenv("DB_PASSWORD", "[REMOVED]"),
-    "database": os.getenv("DB_NAME", "buspassdb"),
-    "port":     int(os.getenv("DB_PORT", 3306))
-}
+from pathlib import Path
+import sys
+
+# Support running the helper directly from the scripts directory.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from settings import database_config
+
+db_config = database_config()
 
 def run():
     db = mysql.connector.connect(**db_config)

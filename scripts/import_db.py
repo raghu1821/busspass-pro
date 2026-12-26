@@ -1,21 +1,15 @@
 import mysql.connector
 import os
 
-print("Connecting to TiDB...")
-db = mysql.connector.connect(
-    host="[REMOVED]",
-    user="[REMOVED]",
-    password="[REMOVED]",
-    database="sys",
-    port=4000,
-    ssl_disabled=False,
-    ssl_verify_cert=False,
-    ssl_verify_identity=False
-)
+from pathlib import Path
+import sys
 
+# Support running the helper directly from the scripts directory.
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+from settings import database_config
+
+db = mysql.connector.connect(**database_config())
 cursor = db.cursor()
-cursor.execute("CREATE DATABASE IF NOT EXISTS buspassdb;")
-cursor.execute("USE buspassdb;")
 
 with open("buspassdb_backup.sql", "r", encoding="utf-16") as f:
     sql_script = f.read()
