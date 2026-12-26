@@ -138,11 +138,11 @@
             <td>
               <div class="actions-cell">
                 <button class="btn btn-primary btn-sm"
-                  onclick="showUserModal(`{{ app.passenger_name }}`, `{{ app.photo }}`, `{{ app.email }}`, `{{ app.phone }}`, `{{ app.category }}`, `{{ app.address }}`, `{{ app.doc_status }}`, {{ app.has_doc }})">
+                  onclick='showUserModal({{ app.passenger_name|tojson }}, {{ app.photo|tojson }}, {{ app.email|tojson }}, {{ app.phone|tojson }}, {{ app.category|tojson }}, {{ app.address|tojson }}, {{ app.doc_status|tojson }}, {{ app.has_doc|tojson }}, {{ app.passenger_id|tojson }})'>
                   &#128269; View
                 </button>
                 {% if app.has_doc %}
-                <a href="/admin/view_doc/{{ app.passenger_name }}" class="btn btn-ghost btn-sm" target="_blank">
+                <a href="/admin/view_doc/{{ app.passenger_id }}" class="btn btn-ghost btn-sm" target="_blank">
                   &#128196; Doc
                 </a>
                 {% endif %}
@@ -152,7 +152,7 @@
                       btn: this,
                       loadingText: 'Approving...',
                       successTitle: 'Approved',
-                      successMsg: 'Email sent to {{ app.passenger_name }}.',
+                      successMsg: 'Application approved.',
                       reload: true,
                       reloadDelay: 1500
                     })">
@@ -163,7 +163,7 @@
                       btn: this,
                       loadingText: 'Rejecting...',
                       successTitle: 'Rejected',
-                      successMsg: 'Rejection email sent to {{ app.passenger_name }}.',
+                      successMsg: 'Application rejected.',
                       reload: true,
                       reloadDelay: 1500
                     })">
@@ -246,7 +246,7 @@
 
   <script src="/static/toast.js"></script>
   <script>
-    function showUserModal(name, photo, email, phone, cat, address, docStatus, hasDoc) {
+    function showUserModal(name, photo, email, phone, cat, address, docStatus, hasDoc, passengerId) {
       document.getElementById('modal-name').textContent    = name;
       document.getElementById('modal-photo').src           = photo;
       document.getElementById('modal-email').textContent   = email;
@@ -269,7 +269,7 @@
       badge.style.color = s.color;
 
       if (hasDoc) {
-        link.href = '/admin/view_doc/' + encodeURIComponent(name);
+        link.href = '/admin/view_doc/' + encodeURIComponent(passengerId);
         link.style.display = 'inline-flex';
       } else {
         link.style.display = 'none';

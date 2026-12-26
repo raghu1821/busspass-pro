@@ -25,6 +25,7 @@ CREATE TABLE `passenger` (
 
 -- 3. Pass Application Table (Stores requests awaiting review)
 CREATE TABLE `pass_application` (
+  `passenger_id` INT NOT NULL,
   `application_id` INT NOT NULL AUTO_INCREMENT,
   `passenger_name` VARCHAR(100) DEFAULT NULL,
   `route_id` INT DEFAULT NULL,
@@ -39,6 +40,7 @@ CREATE TABLE `pass_application` (
 
 -- 4. Pass Table (Stores active/valid passes with QR Code references)
 CREATE TABLE `pass` (
+  `passenger_id` INT NOT NULL,
   `pass_id` INT NOT NULL AUTO_INCREMENT,
   `passenger_name` VARCHAR(100) DEFAULT NULL,
   `pass_type` VARCHAR(50) DEFAULT NULL,
@@ -50,6 +52,7 @@ CREATE TABLE `pass` (
 
 -- 5. Payment Table (Stores payment records for issued bus passes)
 CREATE TABLE `payment` (
+  `passenger_id` INT NOT NULL,
   `payment_id` INT NOT NULL AUTO_INCREMENT,
   `application_id` INT NOT NULL,
   `passenger_name` VARCHAR(255) NOT NULL,

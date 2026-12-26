@@ -86,13 +86,13 @@
       <!-- Action Buttons -->
       <div class="doc-actions">
         {% if doc.doc_status != 'Verified' %}
-        <a href="/admin/verify_doc/{{ doc.full_name }}" class="btn btn-success"
+        <a href="/admin/verify_doc/{{ doc.passenger_id }}" class="btn btn-success"
           onclick="return confirm('Mark this document as Verified?')">
           ✅ Verify Document
         </a>
         {% endif %}
         {% if doc.doc_status != 'Rejected' %}
-        <a href="/admin/reject_doc/{{ doc.full_name }}" class="btn btn-danger"
+        <a href="/admin/reject_doc/{{ doc.passenger_id }}" class="btn btn-danger"
           onclick="return confirm('Reject this document? User will need to re-upload.')">
           ❌ Reject Document
         </a>

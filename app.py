@@ -1,4 +1,6 @@
 import mysql.connector
+import hmac
+import secrets
 from flask import Flask, render_template, request, session, redirect, send_file, jsonify
 from flask_mail import Mail, Message
 from werkzeug.utils import secure_filename
@@ -7,8 +9,6 @@ from reportlab.pdfgen import canvas
 import os
 import random
 import string
-import threading
-from datetime import datetime, timedelta
 from werkzeug.security import generate_password_hash, check_password_hash
 from settings import database_config, required_setting
 
@@ -57,91 +57,16 @@ def _run_migrations():
         db = get_db()
         c = db.cursor()
 
-        # 0. Clean up any orphaned records (where passenger_name does not match a valid full_name)
-        try:
-            c.execute("""
-                DELETE FROM pass_application 
-                WHERE passenger_name NOT IN (SELECT full_name FROM passenger)
-            """)
-            c.execute("""
-                DELETE FROM pass 
-                WHERE passenger_name NOT IN (SELECT full_name FROM passenger)
-            """)
-            # Clean orphaned Payment records (where application_id is not in Pass_Application)
-            try:
-                c.execute("""
-                    DELETE FROM payment 
-                    WHERE application_id NOT IN (SELECT application_id FROM pass_application)
-                """)
-            except Exception:
-                pass  # Payment table may not exist yet on first run
-            # Clean orphaned Feedback records
-            try:
-                c.execute("""
-                    DELETE FROM feedback 
-                    WHERE passenger_name NOT IN (SELECT full_name FROM passenger)
-                """)
-            except Exception:
-                pass  # Feedback table may not exist yet on first run
-
-            # Clean stale 'Approved' applications for passengers who already have an Active pass
-            # These are duplicates/leftovers that cause "Pay & Activate" to appear incorrectly
-            try:
-                c.execute("""
-                    DELETE FROM pass_application
-                    WHERE status = 'Approved'
-                    AND passenger_name IN (
-                        SELECT passenger_name FROM pass WHERE status = 'Active'
-                    )
-                """)
-            except Exception:
-                pass
-
-            db.commit()
-            print("Migration: Purged orphaned records from database")
-        except Exception as cleanup_err:
-            print(f"Migration clean-up warning (non-fatal): {cleanup_err}")
-
-        # 0.1. Ensure passenger_id columns exist in tables and back-populate them
-        try:
-            # pass_application table
-            c.execute("SHOW COLUMNS FROM pass_application LIKE 'passenger_id'")
-            if not c.fetchone():
-                c.execute("ALTER TABLE pass_application ADD COLUMN passenger_id INT DEFAULT NULL")
-                c.execute("UPDATE pass_application pa JOIN passenger p ON pa.passenger_name = p.full_name SET pa.passenger_id = p.passenger_id")
+        # Keep unmatched requests for review. A name alone cannot prove that
+        # a passenger was removed or that an approved request is a duplicate.
+        c.execute("SHOW COLUMNS FROM passenger LIKE 'password'")
+        column = c.fetchone()
+        if column and isinstance(column[1], str):
+            import re
+            size = re.fullmatch(r"varchar\((\d+)\)", column[1].lower())
+            if size and int(size[1]) < 255:
+                c.execute("ALTER TABLE passenger MODIFY password VARCHAR(255) NOT NULL")
                 db.commit()
-                print("Migration: Added passenger_id to pass_application")
-            
-            # pass table
-            c.execute("SHOW COLUMNS FROM pass LIKE 'passenger_id'")
-            if not c.fetchone():
-                c.execute("ALTER TABLE pass ADD COLUMN passenger_id INT DEFAULT NULL")
-                c.execute("UPDATE pass pa JOIN passenger p ON pa.passenger_name = p.full_name SET pa.passenger_id = p.passenger_id")
-                db.commit()
-                print("Migration: Added passenger_id to pass")
-
-            # payment table
-            c.execute("SHOW COLUMNS FROM payment LIKE 'passenger_id'")
-            if not c.fetchone():
-                c.execute("ALTER TABLE payment ADD COLUMN passenger_id INT DEFAULT NULL")
-                # Handle payment if it matches application
-                c.execute("""
-                    UPDATE payment pay 
-                    JOIN pass_application pa ON pay.application_id = pa.application_id 
-                    SET pay.passenger_id = pa.passenger_id
-                """)
-                db.commit()
-                print("Migration: Added passenger_id to payment")
-
-            # feedback table
-            c.execute("SHOW COLUMNS FROM feedback LIKE 'passenger_id'")
-            if not c.fetchone():
-                c.execute("ALTER TABLE feedback ADD COLUMN passenger_id INT DEFAULT NULL")
-                c.execute("UPDATE feedback f JOIN passenger p ON f.passenger_name = p.full_name SET f.passenger_id = p.passenger_id")
-                db.commit()
-                print("Migration: Added passenger_id to feedback")
-        except Exception as db_err:
-            print(f"Migration passenger_id columns check warning (non-fatal): {db_err}")
 
         # 1. Create Payment table if it doesn't exist
         c.execute("""
@@ -170,6 +95,37 @@ def _run_migrations():
         """)
         db.commit()
         print("Migration: Ensured Feedback table exists")
+
+        # Link requests and passes by account. Do not guess between namesakes.
+        for table in ("pass_application", "pass", "feedback", "payment"):
+            c.execute(f"SHOW COLUMNS FROM {table} LIKE 'passenger_id'")
+            if not c.fetchone():
+                c.execute(f"ALTER TABLE {table} ADD COLUMN passenger_id INT DEFAULT NULL")
+        for table in ("pass_application", "pass", "feedback"):
+            c.execute(f"""
+                UPDATE {table} AS record
+                JOIN (
+                    SELECT full_name, MIN(passenger_id) AS passenger_id
+                    FROM passenger GROUP BY full_name HAVING COUNT(*) = 1
+                ) AS owner ON owner.full_name = record.passenger_name
+                SET record.passenger_id = owner.passenger_id
+                WHERE record.passenger_id IS NULL
+            """)
+        c.execute("""
+            UPDATE payment AS pay
+            JOIN pass_application AS pa ON pay.application_id = pa.application_id
+            SET pay.passenger_id = pa.passenger_id WHERE pay.passenger_id IS NULL
+        """)
+        c.execute("""
+            CREATE TABLE IF NOT EXISTS password_reset (
+                passenger_id INT PRIMARY KEY,
+                challenge CHAR(64) NOT NULL UNIQUE,
+                code_digest CHAR(64) NOT NULL,
+                expires_at DATETIME NOT NULL,
+                attempts INT NOT NULL DEFAULT 0
+            )
+        """)
+        db.commit()
 
         # 4. Add created_at to Pass_Application if missing
         c.execute("SHOW COLUMNS FROM pass_application LIKE 'created_at'")
@@ -286,7 +242,7 @@ def verify_pass(pass_id):
     cursor.execute("""
         SELECT pass.*, passenger.photo, passenger.category
         FROM pass
-        LEFT JOIN passenger ON pass.passenger_name = passenger.full_name
+        LEFT JOIN passenger ON pass.passenger_id = passenger.passenger_id
         WHERE pass.pass_id = %s
     """, (pass_id,))
     pass_data = cursor.fetchone()
@@ -310,6 +266,8 @@ def register():
         address = request.form["address"].strip()
         category = request.form["category"].strip()
         password = request.form["password"].strip()
+        if len(password) < 6:
+            return redirect("/register?msg=Use+at+least+six+characters+for+your+password.&type=error")
 
         # Photo Upload
         photo = request.files.get("photo")
@@ -324,8 +282,6 @@ def register():
 
         cursor = get_db().cursor()
 
-        pass # Allowed duplicate names now that we join on passenger_id
-
         query = """
 INSERT INTO passenger
 (full_name, email, phone, address, category, password, photo)
@@ -338,12 +294,13 @@ VALUES (%s, %s, %s, %s, %s, %s, %s)
     phone,
     address,
     category,
-    password,
+    generate_password_hash(password),
     photo_base64
 )
 
         try:
             cursor.execute(query, values)
+            new_passenger_id = cursor.lastrowid
             get_db().commit()
 
             # Handle optional document upload during registration
@@ -359,8 +316,8 @@ VALUES (%s, %s, %s, %s, %s, %s, %s)
                         doc_uri = f"data:{mime};base64,{b64}"
                         doc_cursor = get_db().cursor()
                         doc_cursor.execute(
-                            "UPDATE passenger SET doc_proof=%s, doc_status='Pending' WHERE full_name=%s",
-                            (doc_uri, full_name)
+                            "UPDATE passenger SET doc_proof=%s, doc_status='Pending' WHERE passenger_id=%s",
+                            (doc_uri, new_passenger_id)
                         )
                         get_db().commit()
 
@@ -369,6 +326,29 @@ VALUES (%s, %s, %s, %s, %s, %s, %s)
             return redirect(f"/register?msg=Error:+Account+with+this+name+or+email+already+exists!&type=error")
 
     return render_template("register.html")
+
+def passenger_password_valid(account, supplied):
+    """Verify a hash, or upgrade a pre-existing plaintext password on successful login."""
+    stored = account.get("password") if account else None
+    if not stored or not supplied:
+        return False
+    if stored.startswith(("scrypt:", "pbkdf2:")) or stored.count("$") >= 2:
+        try:
+            return check_password_hash(stored, supplied)
+        except (TypeError, ValueError):
+            return False
+    if not hmac.compare_digest(stored.encode(), supplied.encode()):
+        return False
+    db = get_db()
+    with db.cursor() as cursor:
+        cursor.execute(
+            "UPDATE passenger SET password=%s WHERE passenger_id=%s AND BINARY password=%s",
+            (generate_password_hash(supplied), account["passenger_id"], stored),
+        )
+        upgraded = cursor.rowcount == 1
+    db.commit()
+    return upgraded
+
 
 @app.route("/login", methods=["GET", "POST"])
 def login():
@@ -389,7 +369,7 @@ def login():
 
         user = cursor.fetchone()
 
-        if user and (user["password"] == password or check_password_hash(user["password"], password)):
+        if passenger_password_valid(user, password):
             session["user"] = user["full_name"]
             session["passenger_id"] = user["passenger_id"]
             return redirect("/dashboard")
@@ -501,9 +481,9 @@ def view_pass():
     # Check if they have an approved but unpaid application
     cursor.execute("""
         SELECT * FROM pass_application 
-        WHERE passenger_name=%s AND status='Approved'
+        WHERE passenger_id=%s AND status='Approved'
         ORDER BY application_id DESC LIMIT 1
-    """, (user,))
+    """, (session['passenger_id'],))
     unpaid_app = cursor.fetchone()
 
     return render_template(
@@ -514,6 +494,8 @@ def view_pass():
 
 @app.route("/generate_qr/<int:pass_id>")
 def generate_qr(pass_id):
+    if "passenger_id" not in session:
+        return redirect("/login")
 
     # Check if pass exists and belongs to user (IDOR Protection)
     cursor = get_db().cursor(dictionary=True)
@@ -521,10 +503,10 @@ def generate_qr(pass_id):
     query = """
     SELECT pass.*, passenger.full_name
     FROM pass
-    LEFT JOIN passenger ON pass.passenger_name = passenger.full_name
-    WHERE pass.pass_id=%s AND pass.passenger_name=%s
+    LEFT JOIN passenger ON pass.passenger_id = passenger.passenger_id
+    WHERE pass.pass_id=%s AND pass.passenger_id=%s
     """
-    cursor.execute(query, (pass_id, session["user"]))
+    cursor.execute(query, (pass_id, session["passenger_id"]))
     pass_data = cursor.fetchone()
 
     if not pass_data:
@@ -573,18 +555,19 @@ def apply_pass():
     
     cursor = get_db().cursor(dictionary=True)
     passenger_name = session["user"]
+    passenger_id = session["passenger_id"]
 
     # Block users from applying if they already have an active pass or a pending/approved application
     cursor.execute(
-        "SELECT * FROM pass_application WHERE passenger_name=%s AND status IN ('Pending', 'Approved')",
-        (passenger_name,)
+        "SELECT * FROM pass_application WHERE passenger_id=%s AND status IN ('Pending', 'Approved')",
+        (passenger_id,)
     )
     if cursor.fetchone():
         return redirect("/dashboard?msg=You+already+have+a+pending+or+approved+application.+Check+your+dashboard.&type=warning")
 
     cursor.execute(
-        "SELECT * FROM pass WHERE passenger_name=%s AND status='Active'",
-        (passenger_name,)
+        "SELECT * FROM pass WHERE passenger_id=%s AND status='Active'",
+        (passenger_id,)
     )
     if cursor.fetchone():
         return redirect("/dashboard?msg=You+already+have+an+active+pass.&type=warning")
@@ -599,11 +582,12 @@ def apply_pass():
 
         query = """
         INSERT INTO pass_application
-        (passenger_name, route_id, pass_type, duration, status)
-        VALUES (%s, %s, %s, %s, %s)
+        (passenger_id, passenger_name, route_id, pass_type, duration, status)
+        VALUES (%s, %s, %s, %s, %s, %s)
         """
 
         values = (
+            passenger_id,
             passenger_name,
             route_id,
             pass_type,
@@ -623,7 +607,7 @@ def apply_pass():
 
     routes = cursor.fetchall()
 
-    cursor.execute("SELECT category FROM passenger WHERE full_name=%s", (passenger_name,))
+    cursor.execute("SELECT category FROM passenger WHERE passenger_id=%s", (passenger_id,))
     p_data = cursor.fetchone()
     category = p_data["category"] if p_data else "General"
 
@@ -659,7 +643,7 @@ def admin():
         CASE WHEN passenger.doc_proof IS NOT NULL THEN 1 ELSE 0 END AS has_doc
         FROM pass_application
         JOIN route ON pass_application.route_id = route.route_id
-        LEFT JOIN passenger ON pass_application.passenger_name = passenger.full_name
+        LEFT JOIN passenger ON pass_application.passenger_id = passenger.passenger_id
         WHERE passenger_name LIKE %s
         ORDER BY pass_application.application_id DESC
         """
@@ -685,7 +669,7 @@ def admin():
         CASE WHEN passenger.doc_proof IS NOT NULL THEN 1 ELSE 0 END AS has_doc
         FROM pass_application
         JOIN route ON pass_application.route_id = route.route_id
-        LEFT JOIN passenger ON pass_application.passenger_name = passenger.full_name
+        LEFT JOIN passenger ON pass_application.passenger_id = passenger.passenger_id
         ORDER BY pass_application.application_id DESC
         """
 
@@ -809,6 +793,8 @@ def activate_pass(app_id):
             VALUES (%s, %s, %s, DATE_ADD(CURDATE(), INTERVAL %s MONTH), 'Active')
         """, (app_data["passenger_name"], session["passenger_id"], app_data["pass_type"], app_data["duration"]))
     
+    pass_id = cursor.lastrowid
+
     # Calculate fare: fetch route base_fare and apply category discount
     cursor.execute("""
         SELECT route.base_fare, passenger.category
@@ -839,9 +825,6 @@ def activate_pass(app_id):
     """, (app_id, app_data["passenger_name"], session["passenger_id"], amount, txn_ref))
 
     # Generate QR Code immediately for new pass
-    cursor.execute("SELECT pass_id FROM pass ORDER BY pass_id DESC LIMIT 1")
-    new_pass = cursor.fetchone()
-    pass_id = new_pass["pass_id"]
     
     base_url = os.getenv("APP_URL", "https://busspass-pro.onrender.com")
     qr_data = f"{base_url}/verify/{pass_id}"
@@ -900,17 +883,16 @@ def revoke(id):
     if "admin" not in session: return redirect("/admin_login")
     
     cursor = get_db().cursor(dictionary=True)
-    # Get the passenger name from the application
-    cursor.execute("SELECT passenger_name FROM pass_application WHERE application_id=%s", (id,))
+    cursor.execute("SELECT passenger_id FROM pass_application WHERE application_id=%s", (id,))
     app_data = cursor.fetchone()
     
     if not app_data:
         return "Not found", 404
 
-    passenger = app_data["passenger_name"]
+    passenger = app_data["passenger_id"]
     
     # Update both Pass and Pass_Application status
-    cursor.execute("UPDATE pass SET status='Revoked' WHERE passenger_name=%s AND status='Active'", (passenger,))
+    cursor.execute("UPDATE pass SET status='Revoked' WHERE passenger_id=%s AND status='Active'", (passenger,))
     cursor.execute("UPDATE pass_application SET status='Revoked' WHERE application_id=%s", (id,))
     
     get_db().commit()
@@ -962,6 +944,8 @@ def export_applications():
 
 @app.route("/download_pass/<int:pass_id>")
 def download_pass(pass_id):
+    if "passenger_id" not in session:
+        return redirect("/login")
     from reportlab.lib.pagesizes import A4
     from reportlab.lib import colors
     from reportlab.lib.units import mm
@@ -974,16 +958,15 @@ def download_pass(pass_id):
     cursor.execute("""
         SELECT pass.*, passenger.photo, passenger.category, passenger.phone, passenger.email
         FROM pass
-        LEFT JOIN passenger ON pass.passenger_name = passenger.full_name
-        WHERE pass.pass_id = %s AND pass.passenger_name = %s
-    """, (pass_id, session["user"]))
+        LEFT JOIN passenger ON pass.passenger_id = passenger.passenger_id
+        WHERE pass.pass_id = %s AND pass.passenger_id = %s
+    """, (pass_id, session["passenger_id"]))
     pass_data = cursor.fetchone()
 
     if not pass_data:
         return redirect("/view_pass?msg=Pass+not+found.&type=error")
 
-    os.makedirs(os.path.join(os.getcwd(), "static", "pdfs"), exist_ok=True)
-    pdf_file = f"static/pdfs/buspass_{pass_id}.pdf"
+    pdf_file = io.BytesIO()
 
     c = pdf_canvas.Canvas(pdf_file, pagesize=A4)
     W, H = A4
@@ -1107,10 +1090,11 @@ def download_pass(pass_id):
 
     c.save()
 
-    # Redirect to the actual static path so the URL shows /static/pdfs/...
-    # Adding a timestamp query param forces the browser to ignore cache if it was updated
-    import time
-    return redirect(f"/static/pdfs/buspass_{pass_id}.pdf?t={int(time.time())}")
+    pdf_file.seek(0)
+    response = send_file(pdf_file, mimetype="application/pdf",
+                         download_name=f"buspass_{pass_id}.pdf")
+    response.headers["Cache-Control"] = "private, no-store"
+    return response
 
 
 @app.route("/logout")
@@ -1298,42 +1282,42 @@ def upload_doc():
     return redirect("/profile?msg=Document+uploaded+successfully!+Awaiting+admin+verification.&type=success")
 
 # ── Admin: Verify / Reject Document ──────────────────────────────────────────
-@app.route("/admin/verify_doc/<passenger_name>")
-def verify_doc(passenger_name):
+@app.route("/admin/verify_doc/<int:passenger_id>")
+def verify_doc(passenger_id):
     if "admin" not in session:
         return redirect("/admin_login")
     db = get_db()
     cursor = db.cursor()
     cursor.execute(
-        "UPDATE passenger SET doc_status='Verified' WHERE full_name=%s",
-        (passenger_name,)
+        "UPDATE passenger SET doc_status='Verified' WHERE passenger_id=%s",
+        (passenger_id,)
     )
     db.commit()
     return redirect("/admin?msg=Document+verified+successfully.&type=success")
 
-@app.route("/admin/reject_doc/<passenger_name>")
-def reject_doc(passenger_name):
+@app.route("/admin/reject_doc/<int:passenger_id>")
+def reject_doc(passenger_id):
     if "admin" not in session:
         return redirect("/admin_login")
     db = get_db()
     cursor = db.cursor()
     cursor.execute(
-        "UPDATE passenger SET doc_status='Rejected', doc_proof=NULL WHERE full_name=%s",
-        (passenger_name,)
+        "UPDATE passenger SET doc_status='Rejected', doc_proof=NULL WHERE passenger_id=%s",
+        (passenger_id,)
     )
     db.commit()
     return redirect("/admin?msg=Document+rejected.+User+must+re-upload.&type=warning")
 
 # ── Admin: View Document (inline) ─────────────────────────────────────────────
-@app.route("/admin/view_doc/<passenger_name>")
-def view_doc(passenger_name):
+@app.route("/admin/view_doc/<int:passenger_id>")
+def view_doc(passenger_id):
     if "admin" not in session:
         return redirect("/admin_login")
     db = get_db()
     cursor = db.cursor(dictionary=True)
     cursor.execute(
-        "SELECT doc_proof, doc_status, full_name, category FROM passenger WHERE full_name=%s",
-        (passenger_name,)
+        "SELECT passenger_id, doc_proof, doc_status, full_name, category FROM passenger WHERE passenger_id=%s",
+        (passenger_id,)
     )
     row = cursor.fetchone()
     if not row or not row.get("doc_proof"):
@@ -1367,8 +1351,8 @@ def edit_profile():
             query += ", photo=%s"
             values.append(new_photo)
 
-        query += " WHERE full_name=%s"
-        values.append(session["user"])
+        query += " WHERE passenger_id=%s"
+        values.append(session["passenger_id"])
 
         cursor.execute(query, tuple(values))
         get_db().commit()
@@ -1408,26 +1392,20 @@ def change_password():
         old_password = request.form["old_password"]
         new_password = request.form["new_password"]
 
-        query = """
-        SELECT * FROM passenger
-        WHERE full_name=%s
-        AND password=%s
-        """
-
         cursor.execute(
-            "SELECT * FROM passenger WHERE full_name=%s",
-            (user,)
+            "SELECT passenger_id, password FROM passenger WHERE passenger_id=%s",
+            (session["passenger_id"],)
         )
-
         data = cursor.fetchone()
-
-        if data and (data["password"] == old_password or check_password_hash(data["password"], old_password)):
-
+        if len(new_password.strip()) < 6:
+            return redirect("/change_password?msg=Use+at+least+six+characters.&type=error")
+        if passenger_password_valid(data, old_password):
             cursor.execute(
-                "UPDATE passenger SET password=%s WHERE full_name=%s",
-                (new_password, user)
+                "UPDATE passenger SET password=%s WHERE passenger_id=%s",
+                (generate_password_hash(new_password.strip()), session["passenger_id"])
             )
 
+            cursor.execute("DELETE FROM password_reset WHERE passenger_id=%s", (session["passenger_id"],))
             get_db().commit()
 
             return redirect("/profile?msg=Password+updated+successfully!&type=success")
@@ -1446,13 +1424,14 @@ def feedback():
         return redirect("/login")
 
     user = session["user"]
+    passenger_id = session["passenger_id"]
     cursor = get_db().cursor()
 
     try:
         # Always fetch today's usage for display
         cursor.execute(
-            "SELECT COUNT(*) FROM feedback WHERE passenger_name=%s AND DATE(created_at) = CURDATE()",
-            (user,)
+            "SELECT COUNT(*) FROM feedback WHERE passenger_id=%s AND DATE(created_at) = CURDATE()",
+            (passenger_id,)
         )
         used_today = cursor.fetchone()[0]
     except Exception as e:
@@ -1464,8 +1443,8 @@ def feedback():
     try:
         # Fetch last submission time for cooldown display
         cursor.execute(
-            "SELECT created_at FROM feedback WHERE passenger_name=%s ORDER BY created_at DESC LIMIT 1",
-            (user,)
+            "SELECT created_at FROM feedback WHERE passenger_id=%s ORDER BY created_at DESC LIMIT 1",
+            (passenger_id,)
         )
         last_row = cursor.fetchone()
         last_submission = last_row[0] if last_row else None
@@ -1502,8 +1481,8 @@ def feedback():
 
         # ── Layer 4: Duplicate message detection ──────────────────
         cursor.execute(
-            "SELECT COUNT(*) FROM feedback WHERE passenger_name=%s AND message=%s",
-            (user, message)
+            "SELECT COUNT(*) FROM feedback WHERE passenger_id=%s AND message=%s",
+            (passenger_id, message)
         )
         if cursor.fetchone()[0] > 0:
             return redirect("/feedback?msg=You+already+sent+this+exact+message+before.+Please+write+something+different.&type=error")
@@ -1511,15 +1490,15 @@ def feedback():
         # ── All checks passed — insert ────────────────────────────
         try:
             cursor.execute(
-                "INSERT INTO feedback (passenger_name, message, topic) VALUES (%s, %s, %s)",
-                (user, message, topic)
+                "INSERT INTO feedback (passenger_id, passenger_name, message, topic) VALUES (%s, %s, %s, %s)",
+                (passenger_id, user, message, topic)
             )
         except Exception as insert_err:
             app.logger.warning(f"Feedback insert with topic failed ({insert_err}), retrying without topic column")
             # Fallback: insert without topic in case column doesn't exist yet
             cursor.execute(
-                "INSERT INTO feedback (passenger_name, message) VALUES (%s, %s)",
-                (user, message)
+                "INSERT INTO feedback (passenger_id, passenger_name, message) VALUES (%s, %s, %s)",
+                (passenger_id, user, message)
             )
         get_db().commit()
 
@@ -1620,20 +1599,20 @@ def delete_user(id):
     db = get_db()
     cursor = db.cursor()
 
-    # Get the passenger's full name first to clean up related records in other tables
-    cursor.execute("SELECT full_name FROM passenger WHERE passenger_id=%s", (id,))
-    user_row = cursor.fetchone()
-    if user_row:
-        full_name = user_row[0]
-        # Delete related applications
-        cursor.execute("DELETE FROM pass_application WHERE passenger_name=%s", (full_name,))
-        # Delete related passes
-        cursor.execute("DELETE FROM pass WHERE passenger_name=%s", (full_name,))
-        # Delete related feedback
-        cursor.execute("DELETE FROM feedback WHERE passenger_name=%s", (full_name,))
-        # Finally delete the passenger
-        cursor.execute("DELETE FROM passenger WHERE passenger_id=%s", (id,))
+    # Delete only the selected account's records. Keep payment history intact.
+    try:
+        cursor.execute("SELECT 1 FROM payment WHERE passenger_id=%s LIMIT 1", (id,))
+        if cursor.fetchone():
+            db.rollback()
+            return redirect("/manage_users?msg=This+account+has+payment+records.&type=warning")
+        for table in ("password_reset", "feedback", "pass", "pass_application", "passenger"):
+            cursor.execute(f"DELETE FROM {table} WHERE passenger_id=%s", (id,))
         db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        cursor.close()
 
     return redirect("/manage_users")
 
@@ -1699,178 +1678,85 @@ def update_route_fare(id):
     get_db().commit()
     return redirect("/manage_routes?msg=Fare+updated+successfully!&type=success")
 
-# ── Feature 1: Forgot Password / OTP ────────────────────────────────────────
-@app.route("/forgot_password", methods=["GET", "POST"])
+# The cookie contains a random reference. Only the email carries the actual code.
+def reset_digest(challenge, code):
+    return hmac.digest(app.secret_key.encode(), f"{challenge}:{code}".encode(), "sha256").hex()
 
+
+def request_reset(email):
+    if not app.config["MAIL_USERNAME"] or not app.config["MAIL_PASSWORD"]:
+        return redirect("/forgot_password?msg=Email+recovery+is+unavailable.&type=error")
+    db = get_db()
+    challenge = secrets.token_hex(32)
+    session["reset_challenge"] = challenge
+    session["reset_email"] = email
+    for key in ("otp_code", "otp_email", "otp_expires"):
+        session.pop(key, None)
+    with db.cursor(dictionary=True) as c:
+        c.execute("SELECT passenger_id FROM passenger WHERE email=%s", (email,))
+        user = c.fetchone()
+        if user:
+            code = f"{secrets.randbelow(1_000_000):06d}"
+            c.execute("""
+                INSERT INTO password_reset (passenger_id, challenge, code_digest, expires_at)
+                VALUES (%s, %s, %s, UTC_TIMESTAMP() + INTERVAL 10 MINUTE)
+                ON DUPLICATE KEY UPDATE challenge=VALUES(challenge), code_digest=VALUES(code_digest),
+                                        expires_at=VALUES(expires_at), attempts=0
+            """, (user["passenger_id"], challenge, reset_digest(challenge, code)))
+    db.commit()
+    if user:
+        try:
+            mail.send(Message("Bus pass password reset", recipients=[email],
+                              body=f"Your password reset code is {code}. It expires in ten minutes."))
+        except Exception:
+            app.logger.warning("Password recovery email could not be sent.")
+            return redirect("/forgot_password?msg=Email+recovery+is+unavailable.&type=error")
+    return redirect("/verify_otp")
+
+
+@app.route("/forgot_password", methods=["GET", "POST"])
 def forgot_password():
     if request.method == "POST":
-        email = request.form["email"]
-        db = get_db()
-        cursor = db.cursor(dictionary=True)
-        cursor.execute("SELECT * FROM passenger WHERE email=%s", (email,))
-        user = cursor.fetchone()
-        if not user:
-            return redirect("/forgot_password?msg=No+account+found+with+that+email.&type=error")
-
-        # Generate 6-digit OTP
-        otp = ''.join(random.choices(string.digits, k=6))
-        expires = datetime.now() + timedelta(minutes=10)
-
-        # Store OTP in session temporarily
-        session["otp_code"]    = otp
-        session["otp_email"]   = email
-        session["otp_expires"] = expires.isoformat()
-
-        # Try sending email via SMTP directly (more reliable than Flask-Mail)
-        mail_user = os.getenv("MAIL_USER", "")
-        mail_pass = os.getenv("MAIL_PASS", "")
-
-        if mail_user and mail_pass:
-            def send_otp_email(to_email, otp_code, sender, password):
-                import smtplib
-                from email.mime.multipart import MIMEMultipart
-                from email.mime.text import MIMEText
-                try:
-                    html_body = f"""
-                    <div style="font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; max-width: 480px; margin: auto; background: #ffffff; color: #2c3e50; border: 1px solid #ccd3dd; border-top: 5px solid #1a3c6e; border-radius: 8px; padding: 32px; box-shadow: 0 4px 6px rgba(0,0,0,0.05);">
-                      <div style="text-align: center; margin-bottom: 24px;">
-                        <h2 style="color: #1a3c6e; margin: 0; font-size: 22px; font-weight: 700; letter-spacing: 0.5px;">BMTC Bus Pass Portal</h2>
-                        <span style="color: #e07b00; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 1px; display: block; margin-top: 4px;">Government of Karnataka</span>
-                      </div>
-                      <hr style="border: 0; border-top: 1px solid #ccd3dd; margin-bottom: 24px;">
-                      <h3 style="color: #2c3e50; margin-top: 0; font-size: 16px;">Password Reset Verification OTP</h3>
-                      <p style="font-size: 14px; line-height: 1.5; color: #5d6d7e;">You requested a password reset. Your One-Time Password (OTP) is below. This OTP is valid for <strong>10 minutes</strong>.</p>
-                      <div style="background: #f5f6fa; border: 1px solid #ccd3dd; border-radius: 6px; text-align: center; padding: 20px; margin: 24px 0;">
-                        <span style="font-size: 36px; font-weight: 700; letter-spacing: 10px; color: #1a3c6e; font-family: monospace;">{otp_code}</span>
-                      </div>
-                      <p style="color: #5d6d7e; font-size: 12px; line-height: 1.5; margin-bottom: 0;">If you did not request this verification code, please ignore this email or contact support if you have security concerns.</p>
-                    </div>"""
-
-                    msg = MIMEMultipart("alternative")
-                    msg["Subject"] = "BMTC Bus Pass Portal — Password Reset OTP"
-                    msg["From"]    = f"BMTC Bus Pass Portal <{sender}>"
-                    msg["To"]      = to_email
-                    msg.attach(MIMEText(html_body, "html"))
-
-                    with smtplib.SMTP("smtp.gmail.com", 587, timeout=15) as server:
-                        server.ehlo()
-                        server.starttls()
-                        server.ehlo()
-                        server.login(sender, password)
-                        server.sendmail(sender, to_email, msg.as_string())
-                    print(f"OTP email sent successfully to {to_email}")
-                except smtplib.SMTPAuthenticationError as e:
-                    print(f"Gmail AUTH ERROR — wrong email/app-password in env vars: {e}")
-                except smtplib.SMTPException as e:
-                    print(f"SMTP error sending OTP: {e}")
-                except Exception as e:
-                    print(f"Unexpected email error: {e}")
-
-            t = threading.Thread(
-                target=send_otp_email,
-                args=(email, otp, mail_user, mail_pass),
-                daemon=True
-            )
-            t.start()
-        else:
-            print("OTP email skipped — MAIL_USER or MAIL_PASS not set in environment variables")
-
-        # Always redirect with OTP visible on screen (reliable fallback)
-        return redirect(f"/verify_otp?demo_otp={otp}&email={email}")
-
+        return request_reset(request.form["email"].strip())
     return render_template("forgot_password.html")
+
 
 @app.route("/verify_otp", methods=["GET", "POST"])
 def verify_otp():
-    if request.method == "POST":
-        entered_otp   = request.form["otp"]
-        new_password  = request.form["new_password"]
-        stored_otp    = session.get("otp_code")
-        stored_email  = session.get("otp_email")
-        expires_str   = session.get("otp_expires")
+    challenge = session.get("reset_challenge")
+    if not challenge:
+        return redirect("/forgot_password?msg=Request+a+new+code.&type=error")
+    if request.method == "GET":
+        return render_template("verify_otp.html", email=session.get("reset_email", ""))
+    password = request.form["new_password"].strip()
+    if len(password) < 6:
+        return redirect("/verify_otp?msg=Use+at+least+six+characters.&type=error")
+    db = get_db()
+    with db.cursor(dictionary=True) as c:
+        c.execute("""
+            SELECT passenger_id, code_digest FROM password_reset
+            WHERE challenge=%s AND expires_at > UTC_TIMESTAMP() AND attempts < 5 FOR UPDATE
+        """, (challenge,))
+        record = c.fetchone()
+        digest = reset_digest(challenge, request.form["otp"].strip())
+        if not record or not hmac.compare_digest(digest, record["code_digest"]):
+            if record:
+                c.execute("UPDATE password_reset SET attempts=attempts+1 WHERE challenge=%s", (challenge,))
+            db.commit()
+            return redirect("/verify_otp?msg=Invalid+or+expired+code.&type=error")
+        c.execute("UPDATE passenger SET password=%s WHERE passenger_id=%s",
+                  (generate_password_hash(password), record["passenger_id"]))
+        c.execute("DELETE FROM password_reset WHERE challenge=%s", (challenge,))
+    db.commit()
+    session.clear()
+    return redirect("/login?msg=Password+reset+successfully!+Please+sign+in.&type=success")
 
-        if not stored_otp or not expires_str:
-            return redirect("/forgot_password?msg=Session+expired.+Please+try+again.&type=error")
 
-        if datetime.now() > datetime.fromisoformat(expires_str):
-            return redirect("/forgot_password?msg=OTP+has+expired.+Please+request+a+new+one.&type=error")
-
-        if entered_otp != stored_otp:
-            return redirect(f"/verify_otp?email={stored_email}&msg=Invalid+OTP.+Please+try+again.&type=error")
-
-        # Update password
-        db = get_db()
-        cursor = db.cursor()
-        cursor.execute("UPDATE passenger SET password=%s WHERE email=%s", (new_password, stored_email))
-        db.commit()
-
-        # Clear OTP session data
-        session.pop("otp_code", None)
-        session.pop("otp_email", None)
-        session.pop("otp_expires", None)
-
-        return redirect("/login?msg=Password+reset+successfully!+Please+sign+in.&type=success")
-
-    return render_template("verify_otp.html",
-                           email=request.args.get("email", ""),
-                           demo_otp=request.args.get("demo_otp", ""))
-
-# ── Resend OTP ───────────────────────────────────────────────────────────────
-@app.route("/resend_otp")
+@app.route("/resend_otp", methods=["POST"])
 def resend_otp():
-    email = session.get("otp_email")
-    if not email:
-        return redirect("/forgot_password?msg=Session+expired.+Please+enter+your+email+again.&type=error")
+    email = session.get("reset_email")
+    return request_reset(email) if email else redirect("/forgot_password")
 
-    # Generate a fresh OTP
-    otp = ''.join(random.choices(string.digits, k=6))
-    expires = datetime.now() + timedelta(minutes=10)
-    session["otp_code"]    = otp
-    session["otp_expires"] = expires.isoformat()
-
-    mail_user = os.getenv("MAIL_USER", "")
-    mail_pass = os.getenv("MAIL_PASS", "")
-
-    if mail_user and mail_pass:
-        def send_otp_email(to_email, otp_code, sender, password):
-            import smtplib
-            from email.mime.multipart import MIMEMultipart
-            from email.mime.text import MIMEText
-            try:
-                html_body = f"""
-                <div style="font-family: 'Helvetica Neue', Helvetica, Arial, sans-serif; max-width: 480px; margin: auto; background: #ffffff; color: #2c3e50; border: 1px solid #ccd3dd; border-top: 5px solid #1a3c6e; border-radius: 8px; padding: 32px; box-shadow: 0 4px 6px rgba(0,0,0,0.05);">
-                  <div style="text-align: center; margin-bottom: 24px;">
-                    <h2 style="color: #1a3c6e; margin: 0; font-size: 22px; font-weight: 700; letter-spacing: 0.5px;">BMTC Bus Pass Portal</h2>
-                    <span style="color: #e07b00; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 1px; display: block; margin-top: 4px;">Government of Karnataka</span>
-                  </div>
-                  <hr style="border: 0; border-top: 1px solid #ccd3dd; margin-bottom: 24px;">
-                  <h3 style="color: #2c3e50; margin-top: 0; font-size: 16px;">Your New OTP</h3>
-                  <p style="font-size: 14px; line-height: 1.5; color: #5d6d7e;">Your verification OTP has been resent. This OTP is valid for <strong>10 minutes</strong>.</p>
-                  <div style="background: #f5f6fa; border: 1px solid #ccd3dd; border-radius: 6px; text-align: center; padding: 20px; margin: 24px 0;">
-                    <span style="font-size: 36px; font-weight: 700; letter-spacing: 10px; color: #1a3c6e; font-family: monospace;">{otp_code}</span>
-                  </div>
-                </div>"""
-                msg = MIMEMultipart("alternative")
-                msg["Subject"] = "BMTC Bus Pass Portal — Your New OTP"
-                msg["From"]    = f"BMTC Bus Pass Portal <{sender}>"
-                msg["To"]      = to_email
-                msg.attach(MIMEText(html_body, "html"))
-                with smtplib.SMTP("smtp.gmail.com", 587, timeout=15) as server:
-                    server.ehlo()
-                    server.starttls()
-                    server.ehlo()
-                    server.login(sender, password)
-                    server.sendmail(sender, to_email, msg.as_string())
-                print(f"Resend OTP email sent to {to_email}")
-            except Exception as e:
-                print(f"Resend OTP email error: {e}")
-
-        t = threading.Thread(target=send_otp_email, args=(email, otp, mail_user, mail_pass), daemon=True)
-        t.start()
-        return redirect(f"/verify_otp?email={email}&msg=New+OTP+sent+to+your+email!&type=success")
-    else:
-        # Demo mode: show OTP on screen
-        return redirect(f"/verify_otp?demo_otp={otp}&email={email}&msg=New+OTP+generated!&type=success")
 
 # ── Feature 3: Real-time Pending Count API (for admin badge) ─────────────────
 @app.route("/api/pending_count")
@@ -1892,22 +1778,22 @@ def renew_pass(pass_id):
     cursor = db.cursor(dictionary=True)
 
     # Get old pass details
-    cursor.execute("SELECT * FROM pass WHERE pass_id=%s", (pass_id,))
+    cursor.execute("SELECT * FROM pass WHERE pass_id=%s AND passenger_id=%s", (pass_id, session["passenger_id"]))
     old_pass = cursor.fetchone()
     if not old_pass:
         return redirect("/view_pass?msg=Pass+not+found.&type=error")
 
     # Check no pending application exists
-    cursor.execute("SELECT * FROM pass_application WHERE passenger_name=%s AND status='Pending'", (session["user"],))
+    cursor.execute("SELECT * FROM pass_application WHERE passenger_id=%s AND status='Pending'", (session["passenger_id"],))
     if cursor.fetchone():
         return redirect("/view_pass?msg=You+already+have+a+pending+renewal+application.&type=warning")
 
     # Get route from the original completed application for this passenger
     cursor.execute("""
         SELECT route_id FROM pass_application
-        WHERE passenger_name=%s AND status='Completed'
+        WHERE passenger_id=%s AND status='Completed'
         ORDER BY application_id DESC LIMIT 1
-    """, (session["user"],))
+    """, (session["passenger_id"],))
     app_route = cursor.fetchone()
 
     if app_route:
@@ -1920,8 +1806,8 @@ def renew_pass(pass_id):
 
     # Submit renewal application
     cursor.execute(
-        "INSERT INTO pass_application (passenger_name, route_id, pass_type, duration, status) VALUES (%s, %s, %s, %s, 'Pending')",
-        (session["user"], route_id, old_pass["pass_type"], 1)
+        "INSERT INTO pass_application (passenger_id, passenger_name, route_id, pass_type, duration, status) VALUES (%s, %s, %s, %s, %s, 'Pending')",
+        (session["passenger_id"], session["user"], route_id, old_pass["pass_type"], 1)
     )
     get_db().commit()
     return redirect("/dashboard?msg=Renewal+application+submitted!+Awaiting+admin+approval.&type=success")
@@ -1944,4 +1830,4 @@ def activity():
 
 
 if __name__ == "__main__":
-    app.run(debug=True)
+    app.run()

@@ -22,11 +22,13 @@ docs/~$*
 
 # Database backups (sensitive data)
 *.sql
+*.dump
 !bus.sql
 
 # Auto-generated files
 static/qrcodes/
 static/uploads/
+static/pdfs/
 
 # Test / debug scripts
 scripts/test_*.py

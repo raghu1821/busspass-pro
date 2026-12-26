@@ -16,12 +16,20 @@ Use Python 3.11 and a MySQL-compatible database. Work with a separate developmen
 | `DB_PORT` | Optional database port. The default is 3306. |
 | `SECRET_KEY` | A unique random Flask signing key. Set it once per environment and share it only among workers of the same deployment. |
 | `APP_URL` | Set this to the application origin for QR verification links. For local use set it to the local application address. |
-| `MAIL_USER`, `MAIL_PASS` | Optional mail account settings for email-based recovery. |
+| `MAIL_USER`, `MAIL_PASS` | Required for email recovery. Without these settings, password reset stays unavailable. |
 
 ## Upgrading an existing deployment
 
 Back up the database first. Keep the existing database and set all required configuration before restarting. Do not reimport the schema. If the administrator password column is shorter than 255 characters, increase its capacity to `VARCHAR(255)` before resetting accounts.
 
 Administrator sign-in now accepts Werkzeug password hashes only. Use `python manage_admin.py` to reset any legacy plaintext administrator account. Disable unused accounts. Rotate previously committed database passwords, login passwords and signing keys through their respective providers. Replacing the signing key invalidates existing sessions.
+
+On startup, the app checks the passenger password column, adds missing passenger ID columns and creates the feedback and password recovery tables as needed. It links older requests only when the name matches one passenger. Review unmatched records and namesakes manually against your original records. Do not assign a request by guesswork.
+
+New and changed passenger passwords are hashed. A successful sign-in also upgrades a legacy plaintext password. Reset exposed passwords immediately, even if the account has since signed in. Email recovery codes expire after ten minutes and allow five attempts.
+
+## Offline tests
+
+Run `python -m unittest discover -s tests -v` from the project root after installing the dependencies. The tests simulate database and email calls. They do not require production settings.
 
 The screenshot utility in `docs` is optional. Use disposable local accounts only. It reads passenger, active-pass, student and administrator logins from the `DEMO_` settings named in that script. Check every screenshot for personal data before publishing it.
